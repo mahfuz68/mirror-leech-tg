@@ -54,11 +54,17 @@ async def update_aria2_options():
 
 async def update_nzb_options():
     LOGGER.info("Get SABnzbd options from server")
+    attempt = 0
     while True:
         try:
             no = (await sabnzbd_client.get_config())["config"]["misc"]
             nzb_options.update(no)
-        except:
+        except Exception as e:
+            attempt += 1
+            if attempt == 1 or attempt % 60 == 0:
+                LOGGER.warning(
+                    f"SABnzbd API not responding yet (attempt {attempt}): {e}. Retrying..."
+                )
             await sleep(0.5)
             continue
         break

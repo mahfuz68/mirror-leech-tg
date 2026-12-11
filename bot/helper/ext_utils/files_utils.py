@@ -455,31 +455,34 @@ class SevenZ:
 
     async def zip(self, dl_path, up_path, pswd):
         size = await get_path_size(dl_path)
-        if self._listener.equal_splits:
+        # /zl: fixed 1950 MiB volumes (ZIP_LEECH_SPLIT_SIZE), never equal
+        # parts. Other tasks keep the existing equal-splits behaviour.
+        is_zipleech = getattr(self._listener, "is_zipleech", False)
+        if self._listener.equal_splits and not is_zipleech:
             parts = -(-size // self._listener.split_size)
-            split_size = (size // parts) + (size % parts)
+            split_size = (size // parts) + (size % parts) if parts else size
         else:
             split_size = self._listener.split_size
-        cmd = [
-            "7z",
-            f"-v{split_size}b",
-            "a",
-            "-mx=0",
-            f"-p{pswd}",
-            up_path,
-            dl_path,
-            "-bsp1",
-            "-bse1",
-            "-bb3",
-        ]
-        if self._listener.is_leech and int(size) > self._listener.split_size:
-            if not pswd:
-                del cmd[4]
-            LOGGER.info(f"Zip: orig_path: {dl_path}, zip_path: {up_path}.0*")
+        # Split into fixed-size volumes only when the data is bigger than
+        # one volume; smaller archives stay a single .zip file.
+        use_volumes = bool(
+            self._listener.is_leech
+            and split_size
+            and int(size) > self._listener.split_size
+        )
+        cmd = ["7z"]
+        if use_volumes:
+            cmd.append(f"-v{split_size}b")
+        cmd += ["a", "-mx=0"]
+        if pswd:
+            cmd.append(f"-p{pswd}")
+        cmd += [up_path, dl_path, "-bsp1", "-bse1", "-bb3"]
+        if use_volumes:
+            LOGGER.info(
+                f"Zip: orig_path: {dl_path}, zip_path: {up_path}.0* "
+                f"(split every {split_size} bytes)"
+            )
         else:
-            del cmd[1]
-            if not pswd:
-                del cmd[3]
             LOGGER.info(f"Zip: orig_path: {dl_path}, zip_path: {up_path}")
         if self._listener.is_cancelled:
             return False
@@ -498,11 +501,19 @@ class SevenZ:
             await clean_target(dl_path)
             return up_path
         else:
-            if await aiopath.exists(up_path):
-                await remove(up_path)
+            # Remove the partial archive (single file and/or volumes) so it
+            # can never be uploaded half-zipped.
+            archive_dir = ospath.dirname(up_path) or "."
+            archive_base = ospath.basename(up_path)
+            for entry in await listdir(archive_dir):
+                if entry == archive_base or entry.startswith(f"{archive_base}."):
+                    await remove(ospath.join(archive_dir, entry))
             try:
                 stderr = stderr.decode().strip()
             except:
                 stderr = "Unable to decode the error!"
             LOGGER.error(f"{stderr}. Unable to zip this path: {dl_path}")
+            if is_zipleech:
+                # /zl must NEVER fall back to uploading the raw file.
+                return False
             return dl_path

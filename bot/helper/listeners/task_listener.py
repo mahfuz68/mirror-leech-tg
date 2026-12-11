@@ -261,11 +261,34 @@ class TaskListener(TaskConfig):
             self.size = await get_path_size(up_dir)
             self.clear()
 
-        if self.compress:
-            up_path = await self.proceed_compress(
-                up_path,
-                gid,
-            )
+        # /zl (zipleech) always goes through zip/archival here -- never a
+        # direct raw upload. The zip itself is capped at 3 simultaneous
+        # jobs (rest queue) inside proceed_compress, and split into
+        # 1950 MiB volumes there when the data is bigger than that.
+        if self.compress or getattr(self, "is_zipleech", False):
+            try:
+                up_path = await self.proceed_compress(
+                    up_path,
+                    gid,
+                )
+            except Exception as e:
+                if not getattr(self, "is_zipleech", False):
+                    raise
+                await self.on_upload_error(f"Failed to zip the file: {e}")
+                return
+            if self.is_cancelled:
+                return
+            if (
+                not up_path
+                or getattr(self, "is_zipleech", False)
+                and not str(up_path).endswith(".zip")
+            ):
+                # Zip failed (or returned the raw path): /zl must not leak
+                # the original file to Telegram unzipped, so fail the task.
+                await self.on_upload_error(
+                    "Failed to zip the file. Zip leech does not upload raw files."
+                )
+                return
             self.is_file = await aiopath.isfile(up_path)
             if self.is_cancelled:
                 return
@@ -274,7 +297,11 @@ class TaskListener(TaskConfig):
         self.name = up_path.replace(f"{up_dir}/", "").split("/", 1)[0]
         self.size = await get_path_size(up_dir)
 
-        if self.is_leech and not self.compress:
+        if (
+            self.is_leech
+            and not self.compress
+            and not getattr(self, "is_zipleech", False)
+        ):
             await self.proceed_split(up_path, gid)
             if self.is_cancelled:
                 return

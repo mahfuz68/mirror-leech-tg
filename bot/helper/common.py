@@ -1,7 +1,7 @@
 from ast import literal_eval
 from aiofiles.os import path as aiopath, remove, makedirs, listdir
 from aiofiles import open as aiopen
-from asyncio import sleep, gather
+from asyncio import Semaphore, TimeoutError, sleep, gather, wait_for
 from os import walk, path as ospath
 from secrets import token_urlsafe
 from aioshutil import move, rmtree
@@ -68,6 +68,28 @@ from .telegram_helper.message_utils import (
     get_tg_link_message,
     temp_download,
 )
+
+
+_zip_semaphore = None
+
+
+def _get_zip_semaphore():
+    """Semaphore limiting simultaneous zips (default 3, rest queue).
+
+    Created lazily so ZIP_CONCURRENCY from config/env is honoured.
+    Returns None when ZIP_CONCURRENCY is 0 (no limit).
+    """
+    global _zip_semaphore
+    if _zip_semaphore is None:
+        try:
+            limit = int(getattr(Config, "ZIP_CONCURRENCY", 3) or 0)
+        except (TypeError, ValueError):
+            limit = 3
+        if limit <= 0:
+            _zip_semaphore = False
+        else:
+            _zip_semaphore = Semaphore(limit)
+    return _zip_semaphore or None
 
 
 class TaskConfig:
@@ -1214,6 +1236,10 @@ class TaskConfig:
         return dl_path
 
     async def proceed_compress(self, dl_path, gid):
+        # /zl (is_zipleech) must always archive, even if this task somehow
+        # reached here without compress being set.
+        if getattr(self, "is_zipleech", False) and not self.compress:
+            self.compress = True
         pswd = self.compress if isinstance(self.compress, str) else ""
         if self.is_leech and self.is_file:
             new_folder = ospath.splitext(dl_path)[0]
@@ -1229,7 +1255,33 @@ class TaskConfig:
         sevenz = SevenZ(self)
         async with task_dict_lock:
             task_dict[self.mid] = SevenZStatus(self, sevenz, gid, "Zip")
-        return await sevenz.zip(dl_path, up_path, pswd)
+        # Optimized zip queue: at most ZIP_CONCURRENCY (default 3) zips run
+        # at the same time, every other zip task waits here (polling so a
+        # cancelled task can leave the queue instead of hanging).
+        zip_sem = _get_zip_semaphore()
+        if zip_sem is None:
+            return await sevenz.zip(dl_path, up_path, pswd)
+        queued_logged = False
+        while True:
+            if self.is_cancelled:
+                return False
+            try:
+                await wait_for(zip_sem.acquire(), timeout=1)
+                break
+            except TimeoutError:
+                if not queued_logged:
+                    queued_logged = True
+                    LOGGER.info(
+                        "Zip queue: waiting for a free zip slot "
+                        f"(max {getattr(Config, 'ZIP_CONCURRENCY', 3)} "
+                        f"simultaneous zips): {self.name}"
+                    )
+        try:
+            if self.is_cancelled:
+                return False
+            return await sevenz.zip(dl_path, up_path, pswd)
+        finally:
+            zip_sem.release()
 
     async def proceed_split(self, dl_path, gid):
         self.files_to_proceed = {}

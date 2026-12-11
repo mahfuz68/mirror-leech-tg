@@ -44,6 +44,9 @@ class Config:
     # Kept under the 2 GiB non-premium Telegram limit. Override with
     # ZIP_LEECH_SPLIT_SIZE in config/env, or per task with -sp.
     ZIP_LEECH_SPLIT_SIZE = 1950 * 1024 * 1024
+    # How many files/folders may be zipped at the same time. Extra zip
+    # tasks wait in queue (used by /zl via proceed_compress). 0 = no limit.
+    ZIP_CONCURRENCY = 3
     MEDIA_GROUP = False
     HYBRID_LEECH = False
     HYDRA_IP = ""
